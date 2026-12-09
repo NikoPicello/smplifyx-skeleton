@@ -14,7 +14,7 @@ For every session, activity and person it:
 | Path | Purpose |
 |---|---|
 | [`fitter_pipeline.py`](fitter_pipeline.py) | **Entry point.** Finds every (session, activity, person) with triangulation results and fits it. |
-| [`run_parallel_sessions.py`](run_parallel_sessions.py) | Orchestrator: runs `fitter_pipeline.py` over many sessions, packed onto idle GPUs. |
+| [`../run_fitting.py`](../run_fitting.py) | Batch runner (in the parent `scripts/` folder): runs `fitter_pipeline.py` over many sessions, packed onto idle GPUs, each job in its own docker container (§3.2). |
 | [`main.py`](main.py) | Fit of one sequence: loading, order of the stages, output writing. Called in-process by `fitter_pipeline.py`. |
 | [`temporal_window/`](temporal_window/) | The optimization, one module per stage: `betas`, `legs`, `root`, `body`, `hands`, `head`, `smoothing`. `_common` holds the window geometry and shared helpers. |
 | [`cmd_parser.py`](cmd_parser.py), [`cfg_files/`](cfg_files/) | Configuration schema and configuration file. (`cfg_files/info.txt` and `idx_mapping.txt` are joint-index notes for the upstream ADT format.) |
@@ -79,6 +79,7 @@ Paths are resolved from the repository location: the scripts read and write `../
 │   └── fit_results/                                                # output (§5)
 └── scripts/
     ├── MKER/scripts/triangulation/             # writes triangulation_results/
+    ├── run_fitting.py                          # batch runner of this stage (§3.2)
     └── smplifyx-skeleton/                      # this repository
 ```
 
@@ -171,37 +172,39 @@ If either fit fails, the script raises once both processes have finished and **s
 
 `main.py` cannot be run on its own: it needs per-sequence arguments (person id, cameras, input folders) that only `fitter_pipeline.py` fills in.
 
-### 3.2 Multi-GPU batch run — `run_parallel_sessions.py`
+### 3.2 Batch run — `../run_fitting.py`
 
-Runs `fitter_pipeline.py -c <config> --sid <sid> --activities <activities> [forwarded args]` over many sessions, each pinned to one GPU with `CUDA_VISIBLE_DEVICES` and started from the repository root. Launch it from the activated `fitter` environment; each job uses the same interpreter. Unlike the runners of the other stages, it stages nothing: it reads `resources/` directly.
+Batch runs go through `run_fitting.py` in the parent `scripts/` folder. It runs on the host with a plain `python3`, and starts one short-lived docker container per job (`scripts/compose.yaml`), which sees only the job's GPU and runs `fitter_pipeline.py -c <config> --sid <sid> --activities <activities> [forwarded args]` in the `fitter` env, from this repository's root. A fresh container per job avoids a long-lived container losing its GPU: if CUDA is unavailable in a container (before the fit, or after a failed fit), the job is retried in a new one. Nothing is staged; the fit reads `resources/` directly. `../run_pipeline.py` chains extraction → triangulation → fitting and fits only the sessions whose triangulation succeeded.
 
 ```bash
-python run_parallel_sessions.py -c cfg_files/fit_smplx_final.yaml                   # auto-discover lego_task sessions, keep watching
-python run_parallel_sessions.py -c cfg_files/fit_smplx_final.yaml 005013 004115     # only these sessions, then exit
-python run_parallel_sessions.py -c cfg_files/fit_smplx_final.yaml --activities lego_task gaze_task --gpus 0,1 --per-gpu 4
-python run_parallel_sessions.py -c cfg_files/fit_smplx_final.yaml 005013 --fitter-args --max-frames 500
-python run_parallel_sessions.py -c cfg_files/fit_smplx_final.yaml --dry-run
+# from scripts/
+python3 run_fitting.py -c cfg_files/fit_smplx_final.yaml                   # auto-discover lego_task sessions, keep watching
+python3 run_fitting.py -c cfg_files/fit_smplx_final.yaml 005013 004115     # only these sessions, then exit
+python3 run_fitting.py -c cfg_files/fit_smplx_final.yaml --activities lego_task gaze_task --gpus 0,1 --per-gpu 4
+python3 run_fitting.py -c cfg_files/fit_smplx_final.yaml 005013 --fitter-args --max-frames 500
+python3 run_fitting.py -c cfg_files/fit_smplx_final.yaml 005013 --dry-run
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `sessions` (positional) | *auto-discover* | Explicit session ids, always run (even if already fitted). Without them, the script auto-discovers sessions (below) and keeps re-scanning for new ones. |
-| `-c`, `--config` | *required* | Forwarded to `fitter_pipeline.py`; also sets the `<X>` of the already-fitted check. |
+| `-c`, `--config` | *required* | Path relative to this repository (it must be under `scripts/`, the folder mounted in the containers). Forwarded to `fitter_pipeline.py`; also sets the `<X>` of the already-fitted check. |
 | `--activities` | `lego_task` | Activities to fit, forwarded to `fitter_pipeline.py --activities`: **only `lego_task` by default**, unlike `fitter_pipeline.py` (all five). Also selects the audit files used by auto-discovery. |
-| `--gpus` | all GPUs (or `$GPUS`) | Comma-separated whitelist of GPU indices. |
+| `--gpus` | all GPUs (or `$GPUS`) | Comma-separated whitelist of host GPU indices. |
 | `--no-gpu-check` | off | Use the `--gpus` list as-is and never call `nvidia-smi` (useful when the probe stalls under load). Requires `--gpus`. |
-| `--per-gpu` | `1` | Concurrent jobs per GPU. |
+| `--per-gpu` | `1` | Concurrent jobs (containers) per GPU. |
+| `--skip-processed` | off | With explicit ids: skip those that already have `fit_results/<sid>_cfg<X>/` output (used by `run_pipeline.py`). |
 | `--poll-interval` | `15` s | Interval between GPU and candidate re-checks. |
-| `--dry-run` | off | Log the planned runs without starting them. |
+| `--dry-run` | off | Start the containers (checks the env and the GPU) but do not run the fit. |
 | `--fitter-args ...` | — | Everything after this flag is forwarded to `fitter_pipeline.py`, e.g. `--max-frames 500` (give activities with `--activities`, not here). **Must be the last flag**: anything after it (including session ids) is forwarded too. |
 
-**Auto-discovery.** Candidates come from the per-activity audit files `resources/<activity>_audit.csv` (`lego_task` → `lego_audit.csv`), written by `../fill_status.py --activities <activity>`. A session is a candidate once its `triangulation_body`, `triangulation_face`, `triangulation_mano` and `fusion` columns all read `OK` in the file of at least one selected activity, and `fit_results/<sid>_cfg<X>/` is still empty or absent. If an audit file is missing, the script exits and names it. `fill_status.py` writes the audit files under its own hard-coded data root (`RESOURCES_DIR = /data-fast/127-data1/npicello/3D_reconstruction`), so auto-discovery only works where that is the same folder as this repository's `resources/`.
+**Auto-discovery.** Candidates come from the per-activity audit files `resources/<activity>_audit.csv` (`lego_task` → `lego_audit.csv`), written by `../utils/fill_status.py --activities <activity>`. A session is a candidate once its `triangulation_body`, `triangulation_face`, `triangulation_mano` and `fusion` columns all read `OK` in the file of at least one selected activity, and `fit_results/<sid>_cfg<X>/` is still empty or absent. Since `resources/` is only visible inside the containers, this check runs in a short CPU container, at most once a minute and only when a GPU slot is free. If an audit file is missing, the script exits and names it. `fill_status.py` writes the audit files under its own hard-coded data root (`RESOURCES_DIR = /data-fast/127-data1/npicello/3D_reconstruction`), so auto-discovery only works where that is the same folder as the `resources/` mounted in the containers.
 
-A GPU is taken only if `nvidia-smi --query-compute-apps` shows no process on it; after that, up to `--per-gpu` of the script's own jobs share it. The already-fitted check only looks for *any* output under `fit_results/<sid>_cfg<X>/`, not for every activity and person.
+A GPU is taken only if the host's `nvidia-smi --query-compute-apps` shows no process on it; after that, up to `--per-gpu` of the script's own jobs share it. The already-fitted check only looks for *any* output under `fit_results/<sid>_cfg<X>/`, not for every activity and person.
 
-A first `SIGINT` sent to the script alone (`kill -INT <pid>`) stops new launches and waits for the running sessions to finish; a second one exits at once and leaves them running. Ctrl-C in the terminal also reaches the running `fitter_pipeline.py` processes, which share the script's process group, so it interrupts their fits as well.
+Ctrl-C stops the running containers and starts no new ones.
 
-**Logs:** `run_logs/<YYYYMMDD_HHMMSS>/<sid>.log` (output of each session's `fitter_pipeline.py`; the per-person fit logs are the `fit_log.txt` files of §5.1) and `run_logs/<run_id>/summary.tsv` (`<sid>\t<exit_code>` per line).
+**Logs:** `scripts/run_logs/fitting_<run_id>/`: `<sid>.log` (output of each session's `fitter_pipeline.py`, all attempts appended; the per-person fit logs are the `fit_log.txt` files of §5.1), `<sid>.container.log`, and `summary.tsv` (`<sid>\t<exit_code>` per line).
 
 ### 3.3 Configuration
 
